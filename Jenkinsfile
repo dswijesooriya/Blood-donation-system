@@ -6,17 +6,10 @@ pipeline {
     agent any
 
     environment {
-        // Read Docker Hub credentials from Jenkins UI
         DOCKERHUB_CRED = credentials('dockerhub-credentials')
-        
-        // Your Docker Hub Username
         DOCKERHUB_USER = 'dswijesooriya'
-        
-        // Use the Jenkins Build Number as the image tag (e.g., :1, :2, :3)
-        IMAGE_TAG = "${BUILD_NUMBER}"
-        
-        // The URL the frontend will use to talk to the backend
-        VITE_API_URL = 'https://bloodlinker.is-a.dev/api'
+        IMAGE_TAG      = "${BUILD_NUMBER}"
+        VITE_API_URL   = 'https://bloodlinker.is-a.dev/api'
     }
 
     stages {
@@ -27,9 +20,6 @@ pipeline {
             }
         }
 
-        // ----------------------------------------------------
-        // BACKEND BUILD & PUSH
-        // ----------------------------------------------------
         stage('Build & Push Backend') {
             steps {
                 echo '🔨 Building backend Docker image...'
@@ -48,9 +38,6 @@ pipeline {
             }
         }
 
-        // ----------------------------------------------------
-        // FRONTEND BUILD & PUSH
-        // ----------------------------------------------------
         stage('Build & Push Frontend') {
             steps {
                 echo '🔨 Building frontend Docker image...'
@@ -68,42 +55,54 @@ pipeline {
             }
         }
 
-        // ----------------------------------------------------
-        // KUBERNETES DEPLOYMENT
-        // ----------------------------------------------------
         stage('Deploy to Kubernetes') {
             steps {
-                echo '☸️ Applying Kubernetes manifests...'
-                // This creates or updates the deployments and services from the YAML files
-                sh "sudo kubectl apply -f kubernetes/"
-                
-                echo '☸️ Updating Kubernetes deployments with new images...'
-                // This updates the running pods to use the newly built images
-                sh "sudo kubectl set image deployment/backend backend=${DOCKERHUB_USER}/bloodlife-backend:${IMAGE_TAG} -n bloodlinker"
-                sh "sudo kubectl set image deployment/frontend frontend=${DOCKERHUB_USER}/bloodlife-frontend:${IMAGE_TAG} -n bloodlinker"
+                // Securely load the credentials for this stage
+                withCredentials([
+                    string(credentialsId: 'bloodlife-mongo-uri', variable: 'MONGO_URI'),
+                    string(credentialsId: 'bloodlife-jwt-secret', variable: 'JWT_SECRET')
+                ]) {
+                    echo '🔐 Generating real secret.yaml from Jenkins credentials...'
+                    sh '''
+                        cat <<EOF > kubernetes/secret.yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: bloodlinker-secrets
+  namespace: bloodlinker
+type: Opaque
+stringData:
+  MONGO_URI: "${MONGO_URI}"
+  JWT_SECRET: "${JWT_SECRET}"
+EOF
+                    '''
+                    
+                    echo '☸️ Applying all Kubernetes manifests...'
+                    // This applies Deployments, Services, and the newly generated Secret
+                    sh "sudo kubectl apply -f kubernetes/"
+                    
+                    echo '☸️ Updating Kubernetes deployments with new images...'
+                    sh "sudo kubectl set image deployment/backend backend=${DOCKERHUB_USER}/bloodlife-backend:${IMAGE_TAG} -n bloodlinker"
+                    sh "sudo kubectl set image deployment/frontend frontend=${DOCKERHUB_USER}/bloodlife-frontend:${IMAGE_TAG} -n bloodlinker"
+                    
+                    echo '🧹 Removing secret.yaml from workspace...'
+                    sh "rm kubernetes/secret.yaml"
+                }
             }
         }
 
-        // ----------------------------------------------------
-        // HEALTH CHECK & VERIFICATION
-        // ----------------------------------------------------
         stage('Verify Rollout & Health Check') {
             steps {
                 echo '🏥 Verifying Kubernetes rollout...'
-                // This blocks the pipeline until the new pods are fully healthy.
                 sh "sudo kubectl rollout status deployment/backend -n bloodlinker --timeout=90s"
                 sh "sudo kubectl rollout status deployment/frontend -n bloodlinker --timeout=90s"
                 
                 echo '🔍 Testing public API health...'
-                // Wait a moment for routing, then hit the real public domain
                 sh "sleep 5 && curl -f https://bloodlinker.is-a.dev/api/health || exit 1"
             }
         }
     }
 
-    // --------------------------------------------------------
-    // POST-ACTIONS
-    // --------------------------------------------------------
     post {
         success {
             echo '🎉 Deployment successful!'
