@@ -36,13 +36,15 @@ pipeline {
                 sh "docker build -t ${DOCKERHUB_USER}/bloodlife-backend:${IMAGE_TAG} ./backend"
                 
                 echo '🚀 Pushing to Docker Hub...'
-                // Log in using the credentials from Jenkins
                 sh "echo \$DOCKERHUB_CRED_PSW | docker login -u \$DOCKERHUB_CRED_USR --password-stdin"
-                sh "docker push ${DOCKERHUB_USER}/bloodlife-backend:${IMAGE_TAG}"
+                retry(3) {
+                    sh "docker push ${DOCKERHUB_USER}/bloodlife-backend:${IMAGE_TAG}"
+                }
                 
-                // Tag it as latest as well so Kubernetes can always find a default
                 sh "docker tag ${DOCKERHUB_USER}/bloodlife-backend:${IMAGE_TAG} ${DOCKERHUB_USER}/bloodlife-backend:latest"
-                sh "docker push ${DOCKERHUB_USER}/bloodlife-backend:latest"
+                retry(3) {
+                    sh "docker push ${DOCKERHUB_USER}/bloodlife-backend:latest"
+                }
             }
         }
 
@@ -52,15 +54,17 @@ pipeline {
         stage('Build & Push Frontend') {
             steps {
                 echo '🔨 Building frontend Docker image...'
-                // Pass the VITE_API_URL as a build argument
                 sh "docker build -t ${DOCKERHUB_USER}/bloodlife-frontend:${IMAGE_TAG} --build-arg VITE_API_URL=${VITE_API_URL} ./frontend"
                 
                 echo '🚀 Pushing to Docker Hub...'
-                sh "docker push ${DOCKERHUB_USER}/bloodlife-frontend:${IMAGE_TAG}"
+                retry(3) {
+                    sh "docker push ${DOCKERHUB_USER}/bloodlife-frontend:${IMAGE_TAG}"
+                }
                 
-                // Tag it as latest
                 sh "docker tag ${DOCKERHUB_USER}/bloodlife-frontend:${IMAGE_TAG} ${DOCKERHUB_USER}/bloodlife-frontend:latest"
-                sh "docker push ${DOCKERHUB_USER}/bloodlife-frontend:latest"
+                retry(3) {
+                    sh "docker push ${DOCKERHUB_USER}/bloodlife-frontend:latest"
+                }
             }
         }
 
@@ -69,9 +73,12 @@ pipeline {
         // ----------------------------------------------------
         stage('Deploy to Kubernetes') {
             steps {
-                echo '☸️ Updating Kubernetes deployments...'
+                echo '☸️ Applying Kubernetes manifests...'
+                // This creates or updates the deployments and services from the YAML files
+                sh "sudo kubectl apply -f kubernetes/"
                 
-                // Tell Kubernetes to use the new image tags
+                echo '☸️ Updating Kubernetes deployments with new images...'
+                // This updates the running pods to use the newly built images
                 sh "sudo kubectl set image deployment/backend backend=${DOCKERHUB_USER}/bloodlife-backend:${IMAGE_TAG} -n bloodlinker"
                 sh "sudo kubectl set image deployment/frontend frontend=${DOCKERHUB_USER}/bloodlife-frontend:${IMAGE_TAG} -n bloodlinker"
             }
@@ -84,7 +91,6 @@ pipeline {
             steps {
                 echo '🏥 Verifying Kubernetes rollout...'
                 // This blocks the pipeline until the new pods are fully healthy.
-                // If the pods crash (e.g. bad code), the pipeline will FAIL here.
                 sh "sudo kubectl rollout status deployment/backend -n bloodlinker --timeout=90s"
                 sh "sudo kubectl rollout status deployment/frontend -n bloodlinker --timeout=90s"
                 
@@ -108,7 +114,6 @@ pipeline {
         }
         always {
             echo '🧹 Cleaning up workspace...'
-            // Clean up any old dangling images to save disk space
             sh 'docker image prune -f || true'
         }
     }
