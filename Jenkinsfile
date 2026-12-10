@@ -71,33 +71,16 @@ pipeline {
         // ----------------------------------------------------
         // KUBERNETES DEPLOYMENT
         // ----------------------------------------------------
-                stage('Deploy to Kubernetes') {
+        stage('Deploy to Kubernetes') {
             steps {
-                echo '🔐 Generating real secret.yaml from Jenkins credentials...'
-                sh '''
-                    cat <<EOF > kubernetes/secret.yaml
-apiVersion: v1
-kind: Secret
-metadata:
-  name: bloodlinker-secrets
-  namespace: bloodlinker
-type: Opaque
-stringData:
-  MONGO_URI: "${MONGO_URI}"
-  JWT_SECRET: "${JWT_SECRET}"
-EOF
-                '''
-                
-                echo '☸️ Applying all Kubernetes manifests...'
-                // Because they are all in one folder, this applies namespace, configmap, secret, deployments, and services
+                echo '☸️ Applying Kubernetes manifests...'
+                // This creates or updates the deployments and services from the YAML files
                 sh "sudo kubectl apply -f kubernetes/"
                 
                 echo '☸️ Updating Kubernetes deployments with new images...'
+                // This updates the running pods to use the newly built images
                 sh "sudo kubectl set image deployment/backend backend=${DOCKERHUB_USER}/bloodlife-backend:${IMAGE_TAG} -n bloodlinker"
                 sh "sudo kubectl set image deployment/frontend frontend=${DOCKERHUB_USER}/bloodlife-frontend:${IMAGE_TAG} -n bloodlinker"
-                
-                echo '🧹 Removing secret.yaml from workspace...'
-                sh "rm kubernetes/secret.yaml"
             }
         }
 
