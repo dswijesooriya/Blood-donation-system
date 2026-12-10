@@ -1,47 +1,25 @@
 // ============================================================
-// BloodLife - Jenkins Pipeline (Declarative)
-// ============================================================
-// This file tells Jenkins how to build and deploy the app.
-// Triggered on git push (via webhook) or manually.
-//
-// Pipeline stages:
-//   1. Checkout       — Jenkins auto-clones the repo
-//   2. Prepare Env    — Writes .env from Jenkins credentials
-//   3. Build Backend  — docker compose build backend
-//   4. Build Frontend — docker compose build frontend
-//   5. Deploy         — docker compose up -d
-//   6. Health Check   — curl /api/health
+// BloodLife - Jenkins Pipeline (Kubernetes Deployment)
 // ============================================================
 
 pipeline {
-    // Run on any available agent (we have 1 Jenkins node)
     agent any
 
-    // --------------------------------------------------------
-    // ENVIRONMENT VARIABLES
-    // --------------------------------------------------------
-    // Secrets come from Jenkins credentials (configured in UI)
-    // VITE_API_URL is the public URL users will access the app on
-    // --------------------------------------------------------
     environment {
-        MONGO_URI       = credentials('bloodlife-mongo-uri')
-        JWT_SECRET      = credentials('bloodlife-jwt-secret')
-        JWT_EXPIRES_IN  = '7d'
-        NODE_ENV        = 'production'
-        VITE_API_URL    = 'https://bloodlinker.is-a.dev/api'
+        // Read Docker Hub credentials from Jenkins UI
+        DOCKERHUB_CRED = credentials('dockerhub-credentials')
+        
+        // Your Docker Hub Username
+        DOCKERHUB_USER = 'dswijesooriya'
+        
+        // Use the Jenkins Build Number as the image tag (e.g., :1, :2, :3)
+        IMAGE_TAG = "${BUILD_NUMBER}"
+        
+        // The URL the frontend will use to talk to the backend
+        VITE_API_URL = 'https://bloodlinker.is-a.dev/api'
     }
 
-    // --------------------------------------------------------
-    // PIPELINE STAGES
-    // --------------------------------------------------------
     stages {
-
-        // ----------------------------------------------------
-        // STAGE 1: CHECKOUT
-        // ----------------------------------------------------
-        // Jenkins automatically checks out the code when
-        // using "Pipeline script from SCM" — no explicit step needed.
-        // ----------------------------------------------------
         stage('Checkout') {
             steps {
                 echo '📥 Code checked out from GitHub'
@@ -50,83 +28,69 @@ pipeline {
         }
 
         // ----------------------------------------------------
-        // STAGE 2: PREPARE ENVIRONMENT
+        // BACKEND BUILD & PUSH
         // ----------------------------------------------------
-        // Writes the .env file that docker-compose.yml reads.
-        // This file is NOT committed to Git — it's created
-        // fresh on each build from Jenkins credentials.
-        // ----------------------------------------------------
-       stage('Prepare Environment') {
-    steps {
-        echo '🔐 Writing .env file from credentials'
-        sh '''
-            cat > .env <<EOF
-MONGO_URI=${MONGO_URI}
-JWT_SECRET=${JWT_SECRET}
-JWT_EXPIRES_IN=${JWT_EXPIRES_IN}
-NODE_ENV=${NODE_ENV}
-VITE_API_URL=${VITE_API_URL}
-EOF
-            echo '✅ .env created'
-            echo "VITE_API_URL in .env: $(grep VITE_API_URL .env)"
-            ls -la .env
-        '''
-    }
-}
-
-        // ----------------------------------------------------
-        // STAGE 3: BUILD BACKEND
-        // ----------------------------------------------------
-        stage('Build Backend') {
+        stage('Build & Push Backend') {
             steps {
                 echo '🔨 Building backend Docker image...'
-                sh 'docker compose build backend'
-                echo '✅ Backend image built'
+                sh "docker build -t ${DOCKERHUB_USER}/bloodlife-backend:${IMAGE_TAG} ./backend"
+                
+                echo '🚀 Pushing to Docker Hub...'
+                // Log in using the credentials from Jenkins
+                sh "echo \$DOCKERHUB_CRED_PSW | docker login -u \$DOCKERHUB_CRED_USR --password-stdin"
+                sh "docker push ${DOCKERHUB_USER}/bloodlife-backend:${IMAGE_TAG}"
+                
+                // Tag it as latest as well so Kubernetes can always find a default
+                sh "docker tag ${DOCKERHUB_USER}/bloodlife-backend:${IMAGE_TAG} ${DOCKERHUB_USER}/bloodlife-backend:latest"
+                sh "docker push ${DOCKERHUB_USER}/bloodlife-backend:latest"
             }
         }
 
         // ----------------------------------------------------
-        // STAGE 4: BUILD FRONTEND
+        // FRONTEND BUILD & PUSH
         // ----------------------------------------------------
-        stage('Build Frontend') {
-    steps {
-        echo '🔨 Building frontend Docker image (no cache)...'
-        sh 'docker compose build --no-cache frontend'
-        echo '✅ Frontend image built'
-    }
-}
-
-        // ----------------------------------------------------
-        // STAGE 5: DEPLOY
-        // ----------------------------------------------------
-        // Stop old containers, start new ones.
-        // --remove-orphans cleans up any leftover containers.
-        // ----------------------------------------------------
-        stage('Deploy') {
-    steps {
-        echo '🚀 Deploying new containers...'
-        sh 'docker compose down --remove-orphans || true'
-        sh 'docker compose up -d --build --force-recreate'
-        echo '✅ Containers started'
-        sh 'docker compose ps'
-    }
-}
-
-        // ----------------------------------------------------
-        // STAGE 6: HEALTH CHECK
-        // ----------------------------------------------------
-        // Wait for backend to boot, then hit /api/health.
-        // If it fails, the pipeline fails — protecting us
-        // from deploying broken builds.
-        // ----------------------------------------------------
-        stage('Health Check') {
+        stage('Build & Push Frontend') {
             steps {
-                echo '🏥 Checking backend health...'
-                sh '''
-                    sleep 15
-                    curl -f http://localhost:5000/api/health || exit 1
-                '''
-                echo '✅ Backend is healthy'
+                echo '🔨 Building frontend Docker image...'
+                // Pass the VITE_API_URL as a build argument
+                sh "docker build -t ${DOCKERHUB_USER}/bloodlife-frontend:${IMAGE_TAG} --build-arg VITE_API_URL=${VITE_API_URL} ./frontend"
+                
+                echo '🚀 Pushing to Docker Hub...'
+                sh "docker push ${DOCKERHUB_USER}/bloodlife-frontend:${IMAGE_TAG}"
+                
+                // Tag it as latest
+                sh "docker tag ${DOCKERHUB_USER}/bloodlife-frontend:${IMAGE_TAG} ${DOCKERHUB_USER}/bloodlife-frontend:latest"
+                sh "docker push ${DOCKERHUB_USER}/bloodlife-frontend:latest"
+            }
+        }
+
+        // ----------------------------------------------------
+        // KUBERNETES DEPLOYMENT
+        // ----------------------------------------------------
+        stage('Deploy to Kubernetes') {
+            steps {
+                echo '☸️ Updating Kubernetes deployments...'
+                
+                // Tell Kubernetes to use the new image tags
+                sh "sudo kubectl set image deployment/backend backend=${DOCKERHUB_USER}/bloodlife-backend:${IMAGE_TAG} -n bloodlinker"
+                sh "sudo kubectl set image deployment/frontend frontend=${DOCKERHUB_USER}/bloodlife-frontend:${IMAGE_TAG} -n bloodlinker"
+            }
+        }
+
+        // ----------------------------------------------------
+        // HEALTH CHECK & VERIFICATION
+        // ----------------------------------------------------
+        stage('Verify Rollout & Health Check') {
+            steps {
+                echo '🏥 Verifying Kubernetes rollout...'
+                // This blocks the pipeline until the new pods are fully healthy.
+                // If the pods crash (e.g. bad code), the pipeline will FAIL here.
+                sh "sudo kubectl rollout status deployment/backend -n bloodlinker --timeout=90s"
+                sh "sudo kubectl rollout status deployment/frontend -n bloodlinker --timeout=90s"
+                
+                echo '🔍 Testing public API health...'
+                // Wait a moment for routing, then hit the real public domain
+                sh "sleep 5 && curl -f https://bloodlinker.is-a.dev/api/health || exit 1"
             }
         }
     }
@@ -140,11 +104,12 @@ EOF
             echo '🌐 App is live at https://bloodlinker.is-a.dev'
         }
         failure {
-            echo '❌ Deployment failed. Check logs above.'
+            echo '❌ Deployment failed. Check the logs above.'
         }
         always {
             echo '🧹 Cleaning up workspace...'
-            sh 'rm -f .env || true'
+            // Clean up any old dangling images to save disk space
+            sh 'docker image prune -f || true'
         }
     }
 }
